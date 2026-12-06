@@ -1,0 +1,9 @@
+# Lokaler Daten-Cache und erzeugte Berichte gehören nicht ins Repository
+cache/
+berichte/
+# Virtuelle Umgebung und Python-Zwischendateien
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store

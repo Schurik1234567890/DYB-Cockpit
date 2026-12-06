@@ -1,0 +1,5 @@
+# Benötigte Python-Pakete. Installation: pip install -r requirements.txt
+numpy>=1.26      # schnelles Rechnen mit Zahlenreihen (Simulation)
+pandas>=2.1      # Tabellen und Zeitreihen (Kursdaten)
+requests>=2.31   # Kursdaten aus dem Internet (Yahoo Finance) laden
+pytest>=8.0      # automatische Tests
