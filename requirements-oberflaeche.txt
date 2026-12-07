@@ -1,0 +1,4 @@
+# Zusätzlich NUR für die Browser-Oberfläche (app.py) nötig.
+# Installation: pip install -r requirements-oberflaeche.txt
+-r requirements.txt
+streamlit>=1.36
