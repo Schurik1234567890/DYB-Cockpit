@@ -14,7 +14,8 @@ import sys
 
 from risikosim import format as fmt
 from risikosim.daten import DatenFehler, kurse_laden
-from risikosim.kennzahlen import berechne_kennzahlen
+from risikosim.kennzahlen import berechne_kennzahlen, log_renditen
+from risikosim.simulation import Einstellungen, simulieren
 
 
 def argumente_lesen(argv: list[str] | None = None) -> argparse.Namespace:
@@ -28,6 +29,11 @@ def argumente_lesen(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ziel", type=float, default=None, help="Take-Profit in Prozent, z. B. 15 für +15 %%")
     p.add_argument("--gebuehr", type=float, default=1.0, help="Ordergebühr pro Kauf/Verkauf in Euro (Standard: 1)")
     p.add_argument("--jahre", type=int, default=5, help="Datenzeitraum der Historie in Jahren (Standard: 5)")
+    p.add_argument("--pfade", type=int, default=10_000, help="Anzahl simulierter Pfade (Standard/Minimum: 10000)")
+    p.add_argument("--block", type=int, default=10, help="Blocklänge für das Bootstrapping in Tagen (Standard: 10)")
+    p.add_argument("--seed", type=int, default=None, help="fester Zufalls-Startwert für reproduzierbare Ergebnisse")
+    p.add_argument("--ohne-drift", action="store_true",
+                   help="erwartete Rendite auf 0 setzen (vorsichtig: vergangener Trend wird nicht fortgeschrieben)")
     args = p.parse_args(argv)
 
     # Eingaben auf Plausibilität prüfen – lieber jetzt eine klare Meldung als später falsche Zahlen.
@@ -41,6 +47,12 @@ def argumente_lesen(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("--ziel muss größer als 0 sein (z. B. 15).")
     if args.gebuehr < 0:
         p.error("--gebuehr darf nicht negativ sein.")
+    if args.gebuehr * 2 >= args.betrag:
+        p.error("Die Gebühren (Kauf + Verkauf) wären so hoch wie der Betrag selbst.")
+    if args.pfade < 10_000:
+        p.error("--pfade muss mindestens 10000 sein, sonst sind die Ränder der Verteilung zu ungenau.")
+    if args.block < 1:
+        p.error("--block muss mindestens 1 sein.")
     return args
 
 
@@ -66,6 +78,50 @@ def kennzahlen_ausgeben(daten, k) -> None:
         print(f"  {name:<34}{wert}")
 
 
+def simulation_ausgeben(args, ergebnisse) -> None:
+    gbm, boot = ergebnisse["GBM"], ergebnisse["Bootstrap"]
+    grenzen = []
+    if args.stop:
+        grenzen.append(f"Stop-Loss -{fmt.zahl(args.stop, 1)} %")
+    if args.ziel:
+        grenzen.append(f"Take-Profit +{fmt.zahl(args.ziel, 1)} %")
+    print(f"\nSIMULATION: {fmt.euro(args.betrag)} für {args.tage} Handelstage, "
+          f"{fmt.zahl(args.pfade, 0)} Pfade")
+    print(f"  Gebühr {fmt.euro(args.gebuehr)} je Kauf/Verkauf"
+          + (f", {', '.join(grenzen)}" if grenzen else ", ohne Stop-Loss/Take-Profit")
+          + (", OHNE Drift (Trend = 0)" if args.ohne_drift else ", Drift aus der Historie")
+          + (f", Seed {args.seed}" if args.seed is not None else ""))
+
+    breite = 26
+    def zeile(name, a, b):
+        print(f"  {name:<34}{a:>{breite}}{b:>{breite}}")
+
+    print()
+    zeile("", "GBM (Normalverteilung)", "Bootstrap (historisch)")
+    zeile("", "-" * 22, "-" * 22)
+    for p in (5, 25, 50, 75, 95):
+        def wert(a):
+            return f"{fmt.euro(a.perzentile_euro[p], True)} ({fmt.prozent(a.perzentile_prozent[p], vorzeichen=True)})"
+        name = f"{p}-%-Perzentil" + (" (Median)" if p == 50 else "")
+        zeile(name, wert(gbm), wert(boot))
+    zeile("", "", "")
+    zeile("Wahrscheinlichkeit Verlust", fmt.prozent(gbm.p_verlust), fmt.prozent(boot.p_verlust))
+    zeile("  … mehr als 10 % Verlust", fmt.prozent(gbm.p_verlust_ueber_10), fmt.prozent(boot.p_verlust_ueber_10))
+    zeile("  … mehr als 10 % Gewinn", fmt.prozent(gbm.p_gewinn_ueber_10), fmt.prozent(boot.p_gewinn_ueber_10))
+    if args.stop:
+        zeile("Stop-Loss zuerst erreicht", fmt.prozent(gbm.p_stop_zuerst), fmt.prozent(boot.p_stop_zuerst))
+    if args.ziel:
+        zeile("Take-Profit zuerst erreicht", fmt.prozent(gbm.p_ziel_zuerst), fmt.prozent(boot.p_ziel_zuerst))
+    if args.stop or args.ziel:
+        zeile("Ø Haltedauer (Tage)", fmt.zahl(gbm.mittlere_haltedauer, 1), fmt.zahl(boot.mittlere_haltedauer, 1))
+    zeile("Value at Risk (95 %)", fmt.euro(gbm.var95), fmt.euro(boot.var95))
+    zeile("Expected Shortfall (95 %)", fmt.euro(gbm.es95), fmt.euro(boot.es95))
+    zeile("Mittelwert", fmt.euro(gbm.mittelwert, True), fmt.euro(boot.mittelwert, True))
+    print("\n  VaR 95 %: In 95 von 100 Fällen ist der Verlust nicht größer als dieser Betrag.")
+    print("  Expected Shortfall 95 %: durchschnittlicher Verlust in den schlechtesten 5 von 100 Fällen.")
+    print()
+
+
 def main(argv: list[str] | None = None) -> int:
     args = argumente_lesen(argv)
     try:
@@ -76,7 +132,11 @@ def main(argv: list[str] | None = None) -> int:
 
     k = berechne_kennzahlen(daten.kurse_eur, daten.handelstage_pro_jahr)
     kennzahlen_ausgeben(daten, k)
-    print("\n(Die Monte-Carlo-Simulation folgt in Schritt 2.)")
+    e = Einstellungen(betrag=args.betrag, tage=args.tage, stop=args.stop, ziel=args.ziel,
+                      gebuehr=args.gebuehr, pfade=args.pfade, blocklaenge=args.block,
+                      seed=args.seed, ohne_drift=args.ohne_drift)
+    ergebnisse = simulieren(log_renditen(daten.kurse_eur).to_numpy(), e)
+    simulation_ausgeben(args, ergebnisse)
     print("Statistische Auswertung vergangener Daten – keine Kursvorhersage, keine Anlageberatung.")
     return 0
 
