@@ -92,11 +92,15 @@ if not analysen:
 for a in analysen:
     boot = a.ergebnisse["Bootstrap"]
     st.subheader(f"{a.daten.name} ({a.daten.ticker})")
-    spalten = st.columns(4)
+    spalten = st.columns(5)
     spalten[0].metric("Median-Ergebnis", fmt.euro(boot.perzentile_euro[50], True))
-    spalten[1].metric("90-%-Spanne", f"{fmt.euro(boot.perzentile_euro[5], True)} … {fmt.euro(boot.perzentile_euro[95], True)}")
-    spalten[2].metric("Verlust-Wahrscheinlichkeit", fmt.prozent(boot.p_verlust))
-    spalten[3].metric("Expected Shortfall 95 %", fmt.euro(boot.es95))
+    spalten[1].metric("5-%-Perzentil", fmt.euro(boot.perzentile_euro[5], True),
+                      help="Untere Grenze der 90-%-Spanne: nur 5 von 100 Fällen waren schlechter.")
+    spalten[2].metric("95-%-Perzentil", fmt.euro(boot.perzentile_euro[95], True),
+                      help="Obere Grenze der 90-%-Spanne: nur 5 von 100 Fällen waren besser.")
+    spalten[3].metric("Verlust-Wahrscheinlichkeit", fmt.prozent(boot.p_verlust))
+    spalten[4].metric("Expected Shortfall 95 %", fmt.euro(boot.es95),
+                      help="Durchschnittlicher Verlust in den schlechtesten 5 von 100 Fällen.")
     if a.kalibrierung:
         q = a.kalibrierung.quoten["Bootstrap"]
         st.caption(f"Modell-Überprüfung (Bootstrap): {fmt.prozent(q.quote)} Treffer in der 90-%-Spanne "
