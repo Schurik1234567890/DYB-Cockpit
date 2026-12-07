@@ -1,7 +1,8 @@
 """Kommandozeilen-Programm für die Gewinn/Verlust-Simulation.
 
-Beispiel:
+Beispiele:
     python analyse.py --ticker SAP.DE --betrag 1000 --tage 20 --stop 8 --ziel 15
+    python analyse.py --ticker SAP.DE AAPL BTC-USD --tage 60     (Vergleichsmodus)
 
 Hinweis: Statistische Simulation auf Basis vergangener Daten –
 keine Kursvorhersage und keine Anlageberatung.
@@ -13,16 +14,18 @@ import argparse
 import sys
 
 from risikosim import format as fmt
-from risikosim.daten import DatenFehler, kurse_laden
-from risikosim.kennzahlen import berechne_kennzahlen, log_renditen
-from risikosim.simulation import Einstellungen, simulieren
+from risikosim.ablauf import analysieren
+from risikosim.bericht import HINWEIS, bericht_html, bericht_speichern, im_browser_oeffnen
+from risikosim.daten import DatenFehler
+from risikosim.simulation import Einstellungen
 
 
 def argumente_lesen(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Realistische Gewinn- und Verlust-Szenarien für Aktien, ETFs und Krypto.",
     )
-    p.add_argument("--ticker", required=True, help="z. B. SAP.DE, AAPL, BTC-USD")
+    p.add_argument("--ticker", required=True, nargs="+",
+                   help="ein oder mehrere Ticker, z. B. SAP.DE oder SAP.DE AAPL BTC-USD (Vergleich)")
     p.add_argument("--betrag", type=float, default=1000.0, help="investierter Betrag in Euro (Standard: 1000)")
     p.add_argument("--tage", type=int, default=20, help="Haltedauer in Handelstagen (Standard: 20)")
     p.add_argument("--stop", type=float, default=None, help="Stop-Loss in Prozent, z. B. 8 für -8 %%")
@@ -34,6 +37,9 @@ def argumente_lesen(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=None, help="fester Zufalls-Startwert für reproduzierbare Ergebnisse")
     p.add_argument("--ohne-drift", action="store_true",
                    help="erwartete Rendite auf 0 setzen (vorsichtig: vergangener Trend wird nicht fortgeschrieben)")
+    p.add_argument("--ohne-kalibrierung", action="store_true", help="Kalibrierungs-Test überspringen (schneller)")
+    p.add_argument("--kein-bericht", action="store_true", help="keinen HTML-Bericht erzeugen")
+    p.add_argument("--kein-browser", action="store_true", help="Bericht erzeugen, aber nicht automatisch öffnen")
     args = p.parse_args(argv)
 
     # Eingaben auf Plausibilität prüfen – lieber jetzt eine klare Meldung als später falsche Zahlen.
@@ -122,23 +128,68 @@ def simulation_ausgeben(args, ergebnisse) -> None:
     print()
 
 
+def kalibrierung_ausgeben(analyse) -> None:
+    kal = analyse.kalibrierung
+    if kal is None:
+        return
+    t = kal.tabelle
+    print(f"MODELL-ÜBERPRÜFUNG: {len(t)} Backtests {fmt.datum(t.index[0])} – {fmt.datum(t.index[-1])}, "
+          f"Haltedauer {kal.horizont} Tage, nur mit damals bekannten Daten")
+    for name, q in kal.quoten.items():
+        print(f"  {name:<10} {fmt.prozent(q.quote):>7} in der 90-%-Spanne "
+              f"(Unsicherheit {fmt.prozent(q.ki_unten, 0)}–{fmt.prozent(q.ki_oben, 0)}), "
+              f"schlechter als 5-%-Perzentil: {fmt.prozent(q.darunter / q.n)} (Ziel 5 %)")
+        print(f"             → {q.urteil}")
+    print()
+
+
+def vergleich_ausgeben(analysen) -> None:
+    print("VERGLEICH (Bootstrap-Methode)")
+    print(f"  {'':<26}" + "".join(f"{a.daten.ticker:>16}" for a in analysen))
+    zeilen = [
+        ("Volatilität p. a.", lambda a: fmt.prozent(a.kennzahlen.vola_jahr)),
+        ("5-%-Perzentil", lambda a: fmt.euro(a.ergebnisse["Bootstrap"].perzentile_euro[5], True)),
+        ("Median", lambda a: fmt.euro(a.ergebnisse["Bootstrap"].perzentile_euro[50], True)),
+        ("95-%-Perzentil", lambda a: fmt.euro(a.ergebnisse["Bootstrap"].perzentile_euro[95], True)),
+        ("Verlust-Wahrscheinlichkeit", lambda a: fmt.prozent(a.ergebnisse["Bootstrap"].p_verlust)),
+        ("Expected Shortfall 95 %", lambda a: fmt.euro(a.ergebnisse["Bootstrap"].es95)),
+        ("Kalibrierung", lambda a: fmt.prozent(a.kalibrierung.quoten["Bootstrap"].quote) if a.kalibrierung else "–"),
+    ]
+    for name, f in zeilen:
+        print(f"  {name:<26}" + "".join(f"{f(a):>16}" for a in analysen))
+    print()
+
+
 def main(argv: list[str] | None = None) -> int:
     args = argumente_lesen(argv)
-    try:
-        daten = kurse_laden(args.ticker, jahre=args.jahre)
-    except DatenFehler as fehler:
-        print(f"Fehler: {fehler}", file=sys.stderr)
-        return 1
-
-    k = berechne_kennzahlen(daten.kurse_eur, daten.handelstage_pro_jahr)
-    kennzahlen_ausgeben(daten, k)
     e = Einstellungen(betrag=args.betrag, tage=args.tage, stop=args.stop, ziel=args.ziel,
                       gebuehr=args.gebuehr, pfade=args.pfade, blocklaenge=args.block,
                       seed=args.seed, ohne_drift=args.ohne_drift)
-    ergebnisse = simulieren(log_renditen(daten.kurse_eur).to_numpy(), e)
-    simulation_ausgeben(args, ergebnisse)
-    print("Statistische Auswertung vergangener Daten – keine Kursvorhersage, keine Anlageberatung.")
-    return 0
+    analysen = []
+    for ticker in args.ticker:
+        try:
+            a = analysieren(ticker, e, jahre=args.jahre, mit_kalibrierung=not args.ohne_kalibrierung)
+        except DatenFehler as fehler:
+            print(f"Fehler bei {ticker}: {fehler}", file=sys.stderr)
+            continue
+        analysen.append(a)
+        kennzahlen_ausgeben(a.daten, a.kennzahlen)
+        for hinweis in a.hinweise[len(a.daten.hinweise):]:
+            print(f"  Hinweis: {hinweis}")
+        simulation_ausgeben(args, a.ergebnisse)
+        kalibrierung_ausgeben(a)
+
+    if not analysen:
+        return 1
+    if len(analysen) > 1:
+        vergleich_ausgeben(analysen)
+    if not args.kein_bericht:
+        pfad = bericht_speichern(bericht_html(analysen), analysen)
+        print(f"Bericht gespeichert: {pfad}")
+        if not args.kein_browser:
+            im_browser_oeffnen(pfad)
+    print(f"\n{HINWEIS}")
+    return 0 if len(analysen) == len(args.ticker) else 1
 
 
 if __name__ == "__main__":
